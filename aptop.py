@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """APERTURE TOP: a gtop-style dashboard that runs inside a terminal.
-Keys or tap the bottom bar: R refresh, Q quit. Needs: python3-requests."""
+Tap the bottom bar, or keys: 1-4 pages, S shell, R refresh, Q quit. Needs: python3-requests."""
 import curses, html, json, locale, os, socket, subprocess, textwrap, threading, time
 import xml.etree.ElementTree as ET
 from collections import deque
@@ -271,7 +271,8 @@ def box(win, y, x, h, w, title):
         put(win, row, x, "│", DIM)
         put(win, row, x + w - 1, "│", DIM)
     put(win, y + h - 1, x, "└" + "─" * (w - 2) + "┘", DIM)
-    put(win, y, x + 2, f" {title} ", BRIGHT, w - 4)
+    if title:
+        put(win, y, x + 2, f" {title} ", BRIGHT, w - 4)
     return y + 1, x + 1, h - 2, w - 2
 
 
@@ -292,43 +293,81 @@ def listing(win, area, rows):
         put(win, y + i, x, text, color, w)
 
 
-def render(win):
+BUTTONS = ["OVERVIEW", "WEATHER", "NEWS", "SYSTEM", "SHELL", "REFRESH", "QUIT"]
+KEYS = dict(zip("1234srq", range(7)))
+
+
+def render(win, page):
     h, w = win.getmaxyx()
     win.erase()
     if h < 20 or w < 60:
         put(win, 0, 0, f"Terminal is {w}x{h}. Need 60x20: shrink the font.", ALERT)
         return
     s, o, half = store["sys"], store["obs"], w // 2
-    put(win, 0, 1, f"APERTURE TOP // {socket.gethostname()}  {s.get('ip', '--')}  UP {s.get('up', '--')}", BRIGHT)
+    put(win, 0, 1, f"APERTURE TOP // {BUTTONS[page]}", BRIGHT)
     put(win, 0, w - 9, f"{datetime.now():%H:%M:%S}", BRIGHT)
-    top = max(6, (h - 2) // 4)
-    mid = max(7, (h - 2) // 3)
-    low = h - 2 - top - mid
-
-    graph(win, box(win, 1, 0, top, half, f"CPU {num(s.get('cpu'))}%  {num(s.get('temp'), 1)}C"), cpu_hist, AMBER)
-    graph(win, box(win, 1, half, top, w - half, f"MEM {num(s.get('mem'))}%  DISK {num(s.get('disk'))}%"), mem_hist, GOOD)
+    body = h - 4  # title row plus a 3-row touch bar
+    upper = body // 2
+    lower = body - upper
 
     now = [(f"{num(o.get('temp'), 1)}C (feels {num(o.get('feels'), 1)}C) {o.get('desc', '')}", BRIGHT),
            (f"HUM {num(o.get('hum'))}%  WIND {o.get('wind', '--')}", AMBER)]
     days = [(f"{d['label']} {num(d['max'])}/{num(d['min'])}C {d['pop']} {d['precis']}", AMBER) for d in store["days"]]
-    y = 1 + top
-    area = box(win, y, 0, mid, half, f"WEATHER [{store['WX']}]")
-    # one line per day so a long description can't push later days off
-    for i, (text, color) in enumerate((now + days)[:area[2]]):
-        put(win, area[0] + i, area[1], text, color, area[3])
     warns = [("! " + title, ALERT) for title, _ in store["warn"]] or [(store["ALERTS"], GOOD)]
-    listing(win, box(win, y, half, mid, w - half, f"ADVISORIES ({len(store['warn'])})"), warns)
+    news = [(f"{stamp} {title}", AMBER) for _, stamp, title, _ in store["news"]] or [("NO DATA", DIM)]
 
-    y += mid
-    news = [(f"{stamp} {title}", AMBER) for _, stamp, title, _ in store["news"]]
-    listing(win, box(win, y, 0, low, half, f"NEWS [{store['NEWS']}]"), news or [("NO DATA", DIM)])
-    area = box(win, y, half, low, w - half, "FACILITY LOG")
-    lines = [(part, c) for text, c in logs for part in textwrap.wrap(text, area[3])]
-    for i, (text, color) in enumerate(lines[-area[2]:]):
-        put(win, area[0] + i, area[1], text, color, area[3])
+    def weather(y, x, height, width):
+        area = box(win, y, x, height, width, f"WEATHER [{store['WX']}]")
+        for i, (text, color) in enumerate((now + days)[:area[2]]):
+            put(win, area[0] + i, area[1], text, color, area[3])
 
-    put(win, h - 1, 0, "[ REFRESH ]".center(half), BRIGHT)
-    put(win, h - 1, half, "[ QUIT ]".center(w - half - 1), BRIGHT)
+    def advisories(y, x, height, width):
+        listing(win, box(win, y, x, height, width, f"ADVISORIES ({len(store['warn'])})"), warns)
+
+    def facility_log(y, x, height, width):
+        area = box(win, y, x, height, width, "FACILITY LOG")
+        lines = [(part, c) for text, c in logs for part in textwrap.wrap(text, area[3])]
+        for i, (text, color) in enumerate(lines[-area[2]:]):
+            put(win, area[0] + i, area[1], text, color, area[3])
+
+    if page == 0:
+        weather(1, 0, upper, half)
+        advisories(1, half, upper, w - half)
+        listing(win, box(win, 1 + upper, 0, lower, half, f"NEWS [{store['NEWS']}]"), news)
+        facility_log(1 + upper, half, lower, w - half)
+    elif page == 1:
+        weather(1, 0, upper, w)
+        advisories(1 + upper, 0, lower, w)
+    elif page == 2:
+        listing(win, box(win, 1, 0, body, w, f"NEWS [{store['NEWS']}]"), news)
+    else:
+        graph(win, box(win, 1, 0, upper, half, f"CPU {num(s.get('cpu'))}%  {num(s.get('temp'), 1)}C"), cpu_hist, AMBER)
+        graph(win, box(win, 1, half, upper, w - half, f"MEM {num(s.get('mem'))}%  DISK {num(s.get('disk'))}%"),
+              mem_hist, GOOD)
+        area = box(win, 1 + upper, 0, lower, half, "HOST")
+        listing(win, area, [(socket.gethostname(), BRIGHT), (f"IP {s.get('ip', '--')}", AMBER),
+                            (f"UP {s.get('up', '--')}", AMBER),
+                            (f"NET {'ONLINE' if s.get('net') else 'OFFLINE'}", AMBER)])
+        facility_log(1 + upper, half, lower, w - half)
+
+    for i, label in enumerate(BUTTONS):
+        x1, x2 = i * w // len(BUTTONS), (i + 1) * w // len(BUTTONS)
+        color = BRIGHT if i == page else DIM
+        box(win, h - 3, x1, 3, x2 - x1, "")
+        put(win, h - 2, x1 + 1, label[:x2 - x1 - 2].center(x2 - x1 - 2),
+            color, x2 - x1 - 2)
+        if i == page:
+            win.chgat(h - 2, x1 + 1, x2 - x1 - 2, curses.A_REVERSE | curses.color_pair(color))
+
+
+def shell():
+    """Hand the whole screen to a real shell until the user types exit."""
+    curses.def_prog_mode()
+    curses.endwin()
+    print("\033[2J\033[HAPERTURE SHELL // type 'exit' to return to the dashboard", flush=True)
+    subprocess.run([os.environ.get("SHELL", "/bin/bash")])
+    curses.reset_prog_mode()
+    curses.flushinp()
 
 
 def main(win):
@@ -344,7 +383,7 @@ def main(win):
     win.timeout(250)
     threading.Thread(target=loop, daemon=True).start()
     sample = message = 0
-    count = 0
+    count = page = 0
     while True:
         now = time.monotonic()
         if now >= sample and "cpu" in store["sys"]:
@@ -355,22 +394,29 @@ def main(win):
             message = now + 20
             log(MESSAGES[count % len(MESSAGES)], DIM)
             count += 1
-        render(win)
+        render(win, page)
         key = win.getch()
-        action = chr(key).lower() if 0 <= key < 256 else ""
+        action = KEYS.get(chr(key).lower()) if 0 <= key < 256 else None
         if key == curses.KEY_MOUSE:
             try:
                 _, x, y, _, state = curses.getmouse()
             except curses.error:
                 continue
             h, w = win.getmaxyx()
-            if y == h - 1 and state & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
-                action = "r" if x < w // 2 else "q"
-        if action == "q":
-            return
-        if action == "r":
+            if y >= h - 3 and state & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+                action = next(i for i in range(len(BUTTONS)) if x < (i + 1) * w // len(BUTTONS))
+        if action is None:
+            continue
+        if action < 4:
+            page = action
+        elif action == 4:
+            shell()
+            win.clear()
+        elif action == 5:
             force.set()
             log("MANUAL SYNC DISPATCHED", BRIGHT)
+        else:
+            return
 
 
 if __name__ == "__main__":
